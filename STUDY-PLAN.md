@@ -14,13 +14,14 @@ flowchart TD
     P3["<b>Phase 3 · Zero trust & isolation</b><br/>multi-tenant APIs, container hardening"]
     P4["<b>Phase 4 · Human IAM with Okta</b><br/>okta-iam-suite<br/>PKCE/OIDC, MFA, joiner-mover-leaver"]
     P5["<b>Phase 5 · Agent identity & delegation</b><br/>conjur-agent-identity<br/>signed grant chains, Cedar"]
-    P6["<b>Phase 6 · Make it yours</b><br/>build a change without an LLM"]
+    P6["<b>Phase 6 · Make it yours</b><br/>build a change without an LLM<br/>incl. runtime tenant onboarding"]
+    P7["<b>Phase 7 · Beyond IAM: multi-tenant SaaS</b><br/>tenant data, lifecycle, limits, federation"]
 
     P0 --> P1 --> P2 --> P3
     P0 --> P4
     P3 --> P5
     P4 --> P5
-    P5 --> P6
+    P5 --> P6 --> P7
 
     subgraph M["Machines (Conjur)"]
         P1
@@ -161,10 +162,61 @@ Phases 1–3 and phase 4 are independent: if you want to start with human logins
 
 Do at least one of these **without an LLM writing the code**. Use [`AGENTS.md`](AGENTS.md) as the checklist of everything a change must touch.
 
-- Add a fifth tenant/environment to the message APIs.
 - Add a third tool to the agent lab with its own Cedar rule.
 - Add a Cedar `forbid` rule that blocks agents outside working hours (pass the hour in `context`).
 - Write a one-page incident report for the compromised-contractor exercise, like you'd give a CISO.
+- **Main exercise:** the tenant onboarding script below.
+
+### Exercise: onboard a new tenant at runtime
+
+Today the lab has exactly four scopes (`acme`/`globex` × `dev`/`prod`), hard-coded on purpose. Write `conjur-sandbox-lab/scripts/onboard-tenant.py` so an admin can run:
+
+```bash
+make onboard-tenant TENANT=initech
+```
+
+and get `initech/dev` and `initech/prod` working end to end, **without editing any file by hand and without touching the existing tenants**.
+
+**What the script must do** (the list in [`AGENTS.md`](AGENTS.md) is your checklist):
+
+1. **Validate the input first.** The tenant name is untrusted text that ends up in policy IDs, file paths, URLs and container names. Allow only something like `^[a-z][a-z0-9-]{1,30}$` and reject names that already exist.
+2. **Load the Conjur policy** for the new branch, modeled on [`policy/05-tenants.yml`](conjur-sandbox-lab/policy/05-tenants.yml): API host, sender host, the four groups, two variables per environment. Adding is a POST; never use it to change existing grants.
+3. **Create the secrets** (ingress token, signing key) at runtime. Reuse the provisioning logic in [`scripts/tenants.py`](conjur-sandbox-lab/scripts/tenants.py) rather than rewriting it. Never print them.
+4. **Start the API containers** with the same hardening as the others (`read_only`, `cap_drop: ALL`, `no-new-privileges`, limits, own network). Generate a Compose override file rather than editing [`docker-compose.yml`](conjur-sandbox-lab/docker-compose.yml).
+5. **Add the gateway routes** to [`config/tenant-nginx.conf`](conjur-sandbox-lab/config/tenant-nginx.conf) and reload the gateway.
+6. **Make validation accept the tenant:** [`config/tenants.json`](conjur-sandbox-lab/config/tenants.json), [`app/message.py`](conjur-sandbox-lab/app/message.py), [`scripts/send-message.py`](conjur-sandbox-lab/scripts/send-message.py).
+7. **Prove isolation before reporting success:** `initech/dev` must accept its own sender and reject every other tenant's (and vice versa). Then `make test-tenants` must still pass for the original four.
+8. **Be safe to re-run.** Running it twice must not rotate secrets or duplicate anything, and a failure halfway must leave a clear state (all or nothing, or resumable).
+
+**Then write `offboard-tenant.py`**, which is harder: revoke with explicit PATCH deletion statements (not POST), stop and remove the containers and routes, remove the secrets, then prove the old token gets **401**. Decide what you keep for audit.
+
+**Design questions to answer in writing:**
+- Who may run onboarding, and how does the script prove the caller is that admin?
+- The repo currently says tenants are "intentionally explicit, not dynamically provisioned untrusted input". What changes in the threat model once they're dynamic?
+- Every tenant still shares one Conjur account, so the account admin can reach all of them. When would a customer require a separate account?
+
+---
+
+## Phase 7 · Beyond IAM: multi-tenant SaaS
+
+**When:** after phases 0–6. Your repo covers the *security* side of multi-tenancy (identity, isolation, scoped secrets). A real SaaS product needs more. These are the gaps, in a sensible order, with a small build exercise for each.
+
+**Reference to read alongside:** [SAP-archive/btp-cap-multitenant-saas](https://github.com/SAP-archive/btp-cap-multitenant-saas) (archived). Read its multitenancy concepts and tenant-container guides for how a vendor does this. Skip the SAP-specific deployment.
+
+| # | Gap | What to learn | Build exercise |
+|---|---|---|---|
+| 1 | **Tenant data** | Isolation models: shared tables with a `tenant_id` column (pool), schema per tenant (bridge), database per tenant (silo). Trade-offs in cost, isolation, and backups. | Store accepted messages in PostgreSQL. Do it with schema per tenant, then with row-level security on a shared table, and try to read another tenant's rows in both. |
+| 2 | **Tenant lifecycle** | Subscribe → provision → upgrade → suspend → offboard, as one state machine. | Extend your phase 6 scripts into states (`provisioning`, `active`, `suspended`, `offboarded`) recorded in one registry file, with a `suspend` that blocks access without deleting data. |
+| 3 | **Upgrading every tenant** | Rolling database migrations across many tenants; what happens when one fails. | Add a column to the messages table and write a script that migrates every tenant schema, stopping safely if one fails. |
+| 4 | **Noisy neighbors** | Per-tenant rate limits and quotas so one customer can't slow down the rest. | Add a per-tenant request limit at the gateway and prove one tenant hitting it doesn't affect the others. |
+| 5 | **Usage metering** | Counting usage per tenant for billing, without leaking one tenant's numbers to another. | Count accepted messages per tenant per day; expose a report only the provider admin can read. |
+| 6 | **Customer identity federation** | Each customer signs in with *their own* identity provider (SAML/OIDC), mapped to the right tenant. | In Okta, add a second identity provider for one tenant and route its users to that tenant only. Check a user from one company can't sign in to another's tenant. |
+| 7 | **Tenant admins** | Delegated administration: each customer manages its own users, never other tenants'. | Give each tenant an admin role that can manage that tenant's Okta group only. Try to cross the boundary. |
+
+Self-check at the end:
+- Which isolation model would you pick for 10 large customers, and which for 10,000 small ones? Why?
+- Where in your system could one tenant's data still leak to another (logs, caches, backups, error messages)?
+- What does offboarding a customer legally and technically require you to delete, and what must you keep?
 
 ---
 
